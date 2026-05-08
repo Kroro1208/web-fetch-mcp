@@ -216,18 +216,61 @@ function isHtmlLikeContentType(contentType: string): boolean {
 
 function hasHiddenCarrierStyle(el: Element): boolean {
 	const style = el.getAttribute("style")?.toLowerCase() ?? "";
+	return hasHiddenCarrierStyleText(style);
+}
+
+function hasHiddenCarrierStyleText(style: string): boolean {
 	return (
-		el.hasAttribute("hidden") ||
-		el.getAttribute("aria-hidden") === "true" ||
 		/display\s*:\s*none/.test(style) ||
 		/visibility\s*:\s*(hidden|collapse)/.test(style) ||
 		/opacity\s*:\s*0(?:[;\s]|$)/.test(style) ||
 		/font-size\s*:\s*(0|1)px/.test(style) ||
 		/color\s*:\s*transparent/.test(style) ||
+		/color\s*:\s*(#fff|#ffffff|white|rgba\(\s*255\s*,\s*255\s*,\s*255\s*,\s*0\s*\))/.test(
+			style,
+		) ||
 		/clip-path\s*:/.test(style) ||
 		/clip\s*:/.test(style) ||
 		/z-index\s*:\s*-\d+/.test(style) ||
 		/(left|right|top|bottom)\s*:\s*-\d{3,}/.test(style)
+	);
+}
+
+function isHiddenCarrierElement(el: Element): boolean {
+	return (
+		el.hasAttribute("hidden") ||
+		el.getAttribute("aria-hidden") === "true" ||
+		hasHiddenCarrierStyle(el)
+	);
+}
+
+function extractHiddenCssSelectors(styleText: string): string[] {
+	return styleText.split("}").flatMap((rule) => {
+		const [selectorText, declarationText] = rule.split("{");
+		if (!selectorText || !declarationText) return [];
+		if (!hasHiddenCarrierStyleText(declarationText.toLowerCase())) return [];
+		return selectorText
+			.split(",")
+			.map((selector) => selector.trim())
+			.filter((selector) => selector.length > 0);
+	});
+}
+
+function findCssHiddenElements(document: Document): Element[] {
+	const styleText = Array.from(document.querySelectorAll("style"))
+		.map((el) => el.textContent ?? "")
+		.join("\n");
+	return Array.from(
+		new Set(
+			extractHiddenCssSelectors(styleText).flatMap((selector) => {
+				try {
+					return Array.from(document.querySelectorAll(selector));
+				} catch {
+					// Ignore selectors jsdom cannot parse; inline hidden markers are still checked.
+					return [];
+				}
+			}),
+		),
 	);
 }
 
@@ -246,6 +289,17 @@ function removeCommentNodes(document: Document): number {
 	return nodes.length;
 }
 
+function inspectCommentNodes(document: Document): SecuritySignal[] {
+	const walker = document.createTreeWalker(document, 128);
+	return Array.from(walkNodes(walker)).flatMap((node): SecuritySignal[] =>
+		detectPromptInjectionPatternIds(node.textContent ?? "").map((id) => ({
+			kind: "prompt-injection-pattern",
+			detail: `comment:${id}`,
+			count: 1,
+		})),
+	);
+}
+
 function sanitizeHtmlForLlm(
 	html: string,
 	url: string,
@@ -255,6 +309,7 @@ function sanitizeHtmlForLlm(
 } {
 	const dom = new JSDOM(html, { url });
 	const { document } = dom.window;
+	const commentInjectionSignals = inspectCommentNodes(document);
 	const removedComments = removeCommentNodes(document);
 	const commentSignals: SecuritySignal[] =
 		removedComments > 0
@@ -266,6 +321,7 @@ function sanitizeHtmlForLlm(
 					},
 				]
 			: [];
+	const cssHiddenElements = findCssHiddenElements(document);
 
 	const metadataElements = Array.from(
 		document.querySelectorAll("script, style, noscript, template, meta, link"),
@@ -284,8 +340,13 @@ function sanitizeHtmlForLlm(
 		el.remove();
 	});
 
-	const hiddenElements = Array.from(document.querySelectorAll("*")).filter(
-		hasHiddenCarrierStyle,
+	const hiddenElements = Array.from(
+		new Set([
+			...cssHiddenElements,
+			...Array.from(document.querySelectorAll("*")).filter(
+				isHiddenCarrierElement,
+			),
+		]),
 	);
 	const hiddenSignals = hiddenElements.flatMap((el): SecuritySignal[] => {
 		const text = el.textContent ?? "";
@@ -324,6 +385,7 @@ function sanitizeHtmlForLlm(
 	return {
 		html: document.documentElement.outerHTML,
 		signals: mergeSecuritySignals([
+			...commentInjectionSignals,
 			...commentSignals,
 			...metadataSignals,
 			...hiddenSignals,
