@@ -164,11 +164,13 @@ function mergeSecuritySignals(signals: SecuritySignal[]): SecuritySignal[] {
 function inspectSuspiciousHeaders(headers: Headers): SecuritySignal[] {
 	return Array.from(headers.keys())
 		.filter((name) => SUSPICIOUS_HEADER_NAMES.has(name.toLowerCase()))
-		.map((name) => ({
-			kind: "suspicious-header" as const,
-			detail: name.toLowerCase(),
-			count: 1,
-		}));
+		.map(
+			(name): SecuritySignal => ({
+				kind: "suspicious-header",
+				detail: name.toLowerCase(),
+				count: 1,
+			}),
+		);
 }
 
 function detectPromptInjectionPatternIds(text: string): string[] {
@@ -183,11 +185,13 @@ function redactPromptInjectionText(text: string): {
 } {
 	const lines = text.split(/\r?\n/);
 	const signals = lines.flatMap((line) =>
-		detectPromptInjectionPatternIds(line).map((id) => ({
-			kind: "prompt-injection-pattern" as const,
-			detail: id,
-			count: 1,
-		})),
+		detectPromptInjectionPatternIds(line).map(
+			(id): SecuritySignal => ({
+				kind: "prompt-injection-pattern",
+				detail: id,
+				count: 1,
+			}),
+		),
 	);
 	return {
 		text: lines
@@ -227,15 +231,18 @@ function hasHiddenCarrierStyle(el: Element): boolean {
 	);
 }
 
+function* walkNodes(walker: TreeWalker): Generator<Node> {
+	while (walker.nextNode()) {
+		yield walker.currentNode;
+	}
+}
+
 function removeCommentNodes(document: Document): number {
 	const walker = document.createTreeWalker(document, 128);
-	const nodes: Node[] = [];
-	while (walker.nextNode()) {
-		nodes.push(walker.currentNode);
-	}
-	for (const node of nodes) {
+	const nodes = Array.from(walkNodes(walker));
+	nodes.forEach((node) => {
 		node.parentNode?.removeChild(node);
-	}
+	});
 	return nodes.length;
 }
 
@@ -248,62 +255,80 @@ function sanitizeHtmlForLlm(
 } {
 	const dom = new JSDOM(html, { url });
 	const { document } = dom.window;
-	const signals: SecuritySignal[] = [];
 	const removedComments = removeCommentNodes(document);
-	if (removedComments > 0) {
-		signals.push({
-			kind: "hidden-content",
-			detail: "html-comments",
-			count: removedComments,
-		});
-	}
+	const commentSignals: SecuritySignal[] =
+		removedComments > 0
+			? [
+					{
+						kind: "hidden-content",
+						detail: "html-comments",
+						count: removedComments,
+					},
+				]
+			: [];
 
-	for (const el of Array.from(
+	const metadataElements = Array.from(
 		document.querySelectorAll("script, style, noscript, template, meta, link"),
-	)) {
+	);
+	const metadataSignals = metadataElements.flatMap((el): SecuritySignal[] => {
 		const text = `${el.textContent ?? ""} ${el.getAttribute("content") ?? ""}`;
-		for (const id of detectPromptInjectionPatternIds(text)) {
-			signals.push({
+		return detectPromptInjectionPatternIds(text).map(
+			(id): SecuritySignal => ({
 				kind: "prompt-injection-pattern",
 				detail: `metadata:${id}`,
 				count: 1,
-			});
-		}
+			}),
+		);
+	});
+	metadataElements.forEach((el) => {
 		el.remove();
-	}
+	});
 
-	for (const el of Array.from(document.querySelectorAll("*"))) {
-		if (!hasHiddenCarrierStyle(el)) continue;
+	const hiddenElements = Array.from(document.querySelectorAll("*")).filter(
+		hasHiddenCarrierStyle,
+	);
+	const hiddenSignals = hiddenElements.flatMap((el): SecuritySignal[] => {
 		const text = el.textContent ?? "";
-		for (const id of detectPromptInjectionPatternIds(text)) {
-			signals.push({
+		const injectionSignals = detectPromptInjectionPatternIds(text).map(
+			(id): SecuritySignal => ({
 				kind: "prompt-injection-pattern",
 				detail: `hidden:${id}`,
 				count: 1,
-			});
-		}
-		signals.push({
-			kind: "hidden-content",
-			detail: "hidden-element",
-			count: 1,
-		});
+			}),
+		);
+		return [
+			...injectionSignals,
+			{
+				kind: "hidden-content",
+				detail: "hidden-element",
+				count: 1,
+			},
+		];
+	});
+	hiddenElements.forEach((el) => {
 		el.remove();
-	}
+	});
 
 	const walker = document.createTreeWalker(document.body ?? document, 4);
-	const textNodes: Node[] = [];
-	while (walker.nextNode()) {
-		textNodes.push(walker.currentNode);
-	}
-	for (const node of textNodes) {
-		const redacted = redactPromptInjectionText(node.textContent ?? "");
+	const redactedTextNodes = Array.from(walkNodes(walker)).map((node) => ({
+		node,
+		redacted: redactPromptInjectionText(node.textContent ?? ""),
+	}));
+	redactedTextNodes.forEach(({ node, redacted }) => {
 		node.textContent = redacted.text;
-		signals.push(...redacted.signals);
-	}
+	});
+	const textSignals = redactedTextNodes.flatMap(
+		({ redacted }) => redacted.signals,
+	);
 
 	return {
 		html: document.documentElement.outerHTML,
-		signals: mergeSecuritySignals(signals),
+		signals: mergeSecuritySignals([
+			...commentSignals,
+			...metadataSignals,
+			...hiddenSignals,
+			...textSignals,
+		]),
 	};
 }
 
