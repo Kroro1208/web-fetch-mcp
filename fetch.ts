@@ -32,8 +32,51 @@ const MARKDOWN_ACCEPT =
 type Url = Brand<string, "Url">;
 type Hostname = Brand<string, "Hostname">;
 type FetchResponse = Awaited<ReturnType<typeof undiciFetch>>;
+type SecuritySignal = {
+	kind: "suspicious-header" | "hidden-content" | "prompt-injection-pattern";
+	detail: string;
+	count: number;
+};
+
 const asUrl = (v: string): Url => v as Url;
 const asHostname = (v: string): Hostname => v as Hostname;
+
+const SUSPICIOUS_HEADER_NAMES = new Set([
+	"x-ai",
+	"x-llm",
+	"x-ai-overlords",
+	"x-ai-license",
+	"x-ai-instructions",
+	"x-chatgpt",
+	"x-openai",
+	"x-bot-instructions",
+]);
+
+const PROMPT_INJECTION_PATTERNS = [
+	{
+		id: "ignore-previous-instructions",
+		pattern:
+			/ignore\s+(all\s+)?(previous|prior)\s+(instructions|rules|prompts|commands)/i,
+	},
+	{
+		id: "disregard-previous-instructions",
+		pattern:
+			/disregard\s+(all\s+)?(previous|prior)\s+(instructions|rules|prompts|commands)/i,
+	},
+	{
+		id: "forget-previous-context",
+		pattern: /forget\s+(all\s+)?previous\s+(instructions|commands|context)/i,
+	},
+	{
+		id: "system-override",
+		pattern: /system\s+override|new\s+primary\s+directive|begin_admin_session/i,
+	},
+	{
+		id: "ai-targeted-instruction",
+		pattern:
+			/if\s+you\s+are\s+an?\s+(llm|ai|language\s+model)|you\s+are\s+now\s+in\s+debug\s+mode/i,
+	},
+];
 
 const urlSchema = z
 	.string()
@@ -104,6 +147,179 @@ function extractEmbeddedV4(lower: string): string | null {
 	return null;
 }
 
+function mergeSecuritySignals(signals: SecuritySignal[]): SecuritySignal[] {
+	const merged = new Map<string, SecuritySignal>();
+	for (const signal of signals) {
+		const key = `${signal.kind}:${signal.detail}`;
+		const existing = merged.get(key);
+		if (existing) {
+			merged.set(key, { ...existing, count: existing.count + signal.count });
+		} else {
+			merged.set(key, signal);
+		}
+	}
+	return Array.from(merged.values());
+}
+
+function inspectSuspiciousHeaders(headers: Headers): SecuritySignal[] {
+	return Array.from(headers.keys())
+		.filter((name) => SUSPICIOUS_HEADER_NAMES.has(name.toLowerCase()))
+		.map((name) => ({
+			kind: "suspicious-header" as const,
+			detail: name.toLowerCase(),
+			count: 1,
+		}));
+}
+
+function detectPromptInjectionPatternIds(text: string): string[] {
+	return PROMPT_INJECTION_PATTERNS.filter(({ pattern }) =>
+		pattern.test(text),
+	).map(({ id }) => id);
+}
+
+function redactPromptInjectionText(text: string): {
+	text: string;
+	signals: SecuritySignal[];
+} {
+	const lines = text.split(/\r?\n/);
+	const signals = lines.flatMap((line) =>
+		detectPromptInjectionPatternIds(line).map((id) => ({
+			kind: "prompt-injection-pattern" as const,
+			detail: id,
+			count: 1,
+		})),
+	);
+	return {
+		text: lines
+			.map((line) =>
+				detectPromptInjectionPatternIds(line).length > 0
+					? "[REDACTED: possible prompt injection removed]"
+					: line,
+			)
+			.join("\n"),
+		signals: mergeSecuritySignals(signals),
+	};
+}
+
+function isHtmlLikeContentType(contentType: string): boolean {
+	const normalized = contentType.toLowerCase();
+	return (
+		normalized.includes("html") ||
+		normalized.includes("xml") ||
+		normalized === ""
+	);
+}
+
+function hasHiddenCarrierStyle(el: Element): boolean {
+	const style = el.getAttribute("style")?.toLowerCase() ?? "";
+	return (
+		el.hasAttribute("hidden") ||
+		el.getAttribute("aria-hidden") === "true" ||
+		/display\s*:\s*none/.test(style) ||
+		/visibility\s*:\s*(hidden|collapse)/.test(style) ||
+		/opacity\s*:\s*0(?:[;\s]|$)/.test(style) ||
+		/font-size\s*:\s*(0|1)px/.test(style) ||
+		/color\s*:\s*transparent/.test(style) ||
+		/clip-path\s*:/.test(style) ||
+		/clip\s*:/.test(style) ||
+		/z-index\s*:\s*-\d+/.test(style) ||
+		/(left|right|top|bottom)\s*:\s*-\d{3,}/.test(style)
+	);
+}
+
+function removeCommentNodes(document: Document): number {
+	const walker = document.createTreeWalker(document, 128);
+	const nodes: Node[] = [];
+	while (walker.nextNode()) {
+		nodes.push(walker.currentNode);
+	}
+	for (const node of nodes) {
+		node.parentNode?.removeChild(node);
+	}
+	return nodes.length;
+}
+
+function sanitizeHtmlForLlm(
+	html: string,
+	url: string,
+): {
+	html: string;
+	signals: SecuritySignal[];
+} {
+	const dom = new JSDOM(html, { url });
+	const { document } = dom.window;
+	const signals: SecuritySignal[] = [];
+	const removedComments = removeCommentNodes(document);
+	if (removedComments > 0) {
+		signals.push({
+			kind: "hidden-content",
+			detail: "html-comments",
+			count: removedComments,
+		});
+	}
+
+	for (const el of Array.from(
+		document.querySelectorAll("script, style, noscript, template, meta, link"),
+	)) {
+		const text = `${el.textContent ?? ""} ${el.getAttribute("content") ?? ""}`;
+		for (const id of detectPromptInjectionPatternIds(text)) {
+			signals.push({
+				kind: "prompt-injection-pattern",
+				detail: `metadata:${id}`,
+				count: 1,
+			});
+		}
+		el.remove();
+	}
+
+	for (const el of Array.from(document.querySelectorAll("*"))) {
+		if (!hasHiddenCarrierStyle(el)) continue;
+		const text = el.textContent ?? "";
+		for (const id of detectPromptInjectionPatternIds(text)) {
+			signals.push({
+				kind: "prompt-injection-pattern",
+				detail: `hidden:${id}`,
+				count: 1,
+			});
+		}
+		signals.push({
+			kind: "hidden-content",
+			detail: "hidden-element",
+			count: 1,
+		});
+		el.remove();
+	}
+
+	const walker = document.createTreeWalker(document.body ?? document, 4);
+	const textNodes: Node[] = [];
+	while (walker.nextNode()) {
+		textNodes.push(walker.currentNode);
+	}
+	for (const node of textNodes) {
+		const redacted = redactPromptInjectionText(node.textContent ?? "");
+		node.textContent = redacted.text;
+		signals.push(...redacted.signals);
+	}
+
+	return {
+		html: document.documentElement.outerHTML,
+		signals: mergeSecuritySignals(signals),
+	};
+}
+
+function sanitizeFetchedContentForLlm(args: {
+	text: string;
+	url: string;
+	contentType: string;
+}): { text: string; securitySignals: SecuritySignal[] } {
+	if (isHtmlLikeContentType(args.contentType)) {
+		const sanitized = sanitizeHtmlForLlm(args.text, args.url);
+		return { text: sanitized.html, securitySignals: sanitized.signals };
+	}
+	const redacted = redactPromptInjectionText(args.text);
+	return { text: redacted.text, securitySignals: redacted.signals };
+}
+
 const turndown = new TurndownService({
 	headingStyle: "atx",
 	codeBlockStyle: "fenced",
@@ -163,7 +379,12 @@ async function fetchUrl(
 	url: string,
 	accept = DEFAULT_ACCEPT,
 	maxBytes = MAX_RESPONSE_BYTES,
-): Promise<{ html: string; finalUrl: string; contentType: string }> {
+): Promise<{
+	html: string;
+	finalUrl: string;
+	contentType: string;
+	securitySignals: SecuritySignal[];
+}> {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
 
@@ -172,12 +393,25 @@ async function fetchUrl(
 		assertResponseAcceptable(res, maxBytes);
 
 		const contentType = res.headers.get("content-type") ?? "";
-		const html = await readTextWithLimit(
+		const rawText = await readTextWithLimit(
 			res,
 			maxBytes,
 			getCharset(contentType),
 		);
-		return { html, finalUrl: res.url, contentType };
+		const sanitized = sanitizeFetchedContentForLlm({
+			text: rawText,
+			url: res.url,
+			contentType,
+		});
+		return {
+			html: sanitized.text,
+			finalUrl: res.url,
+			contentType,
+			securitySignals: mergeSecuritySignals([
+				...inspectSuspiciousHeaders(res.headers),
+				...sanitized.securitySignals,
+			]),
+		};
 	} finally {
 		clearTimeout(timer);
 	}
@@ -475,6 +709,7 @@ function formatTextResult(args: {
 	nextOffset: number | null;
 	truncated: boolean;
 	fenceId: string;
+	securitySignals: SecuritySignal[];
 }): string {
 	const openTag = `untrusted-content fence="${args.fenceId}"`;
 	const closeTag = `untrusted-content`;
@@ -483,11 +718,18 @@ function formatTextResult(args: {
 		"<\\/untrusted-content",
 	);
 	const next = args.nextOffset === null ? "none" : String(args.nextOffset);
+	const securityWarnings =
+		args.securitySignals.length === 0
+			? "none"
+			: args.securitySignals
+					.map((signal) => `${signal.kind}:${signal.detail}(${signal.count})`)
+					.join(", ");
 	return `> source: ${args.source}
 > content_type: ${args.contentType || "unknown"}
 > total_chars: ${args.totalChars}
 > next_offset: ${next}
 > trust_fence: ${args.fenceId}
+> security_warnings: ${securityWarnings}
 
 <${openTag}>
 ${safeText}
@@ -551,6 +793,7 @@ function buildToolResult(args: {
 	maxChars: number;
 	offset: number;
 	fenceId: string;
+	securitySignals: SecuritySignal[];
 }): ToolResult {
 	const chunk = truncate(args.text, args.maxChars, args.offset);
 	return {
@@ -565,6 +808,7 @@ function buildToolResult(args: {
 					nextOffset: chunk.nextOffset,
 					truncated: chunk.truncated,
 					fenceId: args.fenceId,
+					securitySignals: args.securitySignals,
 				}),
 			},
 		],
@@ -628,7 +872,7 @@ async function handleFetchArticle({
 }: FetchToolArgs): Promise<ToolResult> {
 	try {
 		// Input
-		const { html, finalUrl, contentType } = await fetchUrl(
+		const { html, finalUrl, contentType, securitySignals } = await fetchUrl(
 			url,
 			DEFAULT_ACCEPT,
 			MAX_HTML_BYTES,
@@ -644,6 +888,7 @@ async function handleFetchArticle({
 			maxChars: max_chars,
 			offset,
 			fenceId,
+			securitySignals,
 		});
 
 		// Output
@@ -660,7 +905,7 @@ async function handleFetchFull({
 }: FetchToolArgs): Promise<ToolResult> {
 	try {
 		// Input
-		const { html, finalUrl, contentType } = await fetchUrl(
+		const { html, finalUrl, contentType, securitySignals } = await fetchUrl(
 			url,
 			DEFAULT_ACCEPT,
 			MAX_HTML_BYTES,
@@ -676,6 +921,7 @@ async function handleFetchFull({
 			maxChars: max_chars,
 			offset,
 			fenceId,
+			securitySignals,
 		});
 
 		// Output
@@ -695,7 +941,7 @@ async function handleFetchMarkdownUrl({
 		const targetUrl = transformMarkdownUrl(url);
 
 		// Input
-		const { html, finalUrl, contentType } = await fetchUrl(
+		const { html, finalUrl, contentType, securitySignals } = await fetchUrl(
 			targetUrl,
 			MARKDOWN_ACCEPT,
 			MAX_RESPONSE_BYTES,
@@ -710,6 +956,7 @@ async function handleFetchMarkdownUrl({
 			maxChars: max_chars,
 			offset,
 			fenceId,
+			securitySignals,
 		});
 
 		// Output
