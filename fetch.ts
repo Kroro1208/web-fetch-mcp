@@ -415,7 +415,10 @@ function extractArticle(
 	const reader = new Readability(dom.window.document);
 	const article = reader.parse();
 	if (!article) return null;
-	return { title: article.title, content: article.content };
+	return {
+		title: article.title ?? new URL(url).hostname,
+		content: article.content ?? "",
+	};
 }
 
 function extractArticleMarkdown(
