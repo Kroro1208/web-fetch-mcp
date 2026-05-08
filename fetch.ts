@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { LookupAddress } from "node:dns";
+import type { LookupAddress, LookupOptions } from "node:dns";
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP, type LookupFunction } from "node:net";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -8,6 +8,7 @@ import { JSDOM } from "jsdom";
 import TurndownService from "turndown";
 import { Agent, fetch as undiciFetch } from "undici";
 import { z } from "zod";
+import type { Brand } from "./brand.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_CONTENT_CHARS = 200_000;
@@ -27,6 +28,11 @@ const DEFAULT_ACCEPT =
 
 const MARKDOWN_ACCEPT =
 	"text/markdown, text/plain;q=0.9, text/html;q=0.4, */*;q=0.1";
+
+type Url = Brand<string, "Url">;
+type Hostname = Brand<string, "Hostname">;
+const asUrl = (v: string): Url => v as Url;
+const asHostname = (v: string): Hostname => v as Hostname;
 
 const urlSchema = z
 	.string()
@@ -111,7 +117,11 @@ turndown.addRule("keep-table", {
 });
 
 function sanitizeElementHtml(node: HTMLElement): string {
-	const clone = node.cloneNode(true) as Element;
+	const clone = node.cloneNode(true);
+	const HTMLElementCtor = node.ownerDocument.defaultView?.HTMLElement;
+	if (!HTMLElementCtor || !(clone instanceof HTMLElementCtor)) {
+		throw new Error("Failed to clone HTML element");
+	}
 	const blocklist =
 		"script, style, iframe, object, embed, link, meta, form, input, button, textarea, select, base, frame, frameset";
 	for (const el of Array.from(clone.querySelectorAll(blocklist))) {
@@ -157,7 +167,7 @@ async function fetchUrl(
 	const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
 
 	try {
-		let currentUrl = url;
+		let currentUrl: Url = asUrl(url);
 		let res: Awaited<ReturnType<typeof undiciFetch>> | null = null;
 
 		for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
@@ -189,7 +199,7 @@ async function fetchUrl(
 }
 
 async function fetchOnce(
-	url: string,
+	url: Url,
 	accept: string,
 	signal: AbortSignal,
 ): Promise<Awaited<ReturnType<typeof undiciFetch>>> {
@@ -217,14 +227,14 @@ async function fetchOnce(
 
 function nextRedirectUrl(
 	res: Awaited<ReturnType<typeof undiciFetch>>,
-	currentUrl: string,
-): string | null {
+	currentUrl: Url,
+): Url | null {
 	if (!isRedirect(res.status)) return null;
 	const location = res.headers.get("location");
 	if (!location) {
 		throw new Error(`HTTP ${res.status} redirect without Location header`);
 	}
-	return new URL(location, currentUrl).toString();
+	return asUrl(new URL(location, currentUrl).toString());
 }
 
 function assertResponseAcceptable(
@@ -246,25 +256,23 @@ function assertResponseAcceptable(
 	}
 }
 
-function assertHttpScheme(url: string): void {
+function assertHttpScheme(url: Url): void {
 	const protocol = new URL(url).protocol;
 	if (protocol !== "http:" && protocol !== "https:") {
 		throw new Error("Blocked: redirect target must use http or https");
 	}
 }
-type FlexibleLookupCallback = (
-	err: NodeJS.ErrnoException | null,
-	address: string | LookupAddress[],
-	family?: number,
-) => void;
-
 function createPinnedAgent(addresses: LookupAddress[]): Agent {
 	const list = addresses.map(({ address, family }) => ({ address, family }));
 	const primary = list[0];
-	const pinnedLookup = (
+	const pinnedLookup: LookupFunction = (
 		_hostname: string,
-		options: { all?: boolean },
-		callback: FlexibleLookupCallback,
+		options: LookupOptions,
+		callback: (
+			err: NodeJS.ErrnoException | null,
+			address: string | LookupAddress[],
+			family?: number,
+		) => void,
 	): void => {
 		if (options.all) {
 			callback(null, list);
@@ -273,7 +281,7 @@ function createPinnedAgent(addresses: LookupAddress[]): Agent {
 		callback(null, primary.address, primary.family);
 	};
 	return new Agent({
-		connect: { lookup: pinnedLookup as LookupFunction },
+		connect: { lookup: pinnedLookup },
 	});
 }
 
@@ -282,7 +290,7 @@ function isRedirect(status: number): boolean {
 }
 
 async function resolveAndAssertAllowedNetwork(
-	url: string,
+	url: Url,
 ): Promise<LookupAddress[]> {
 	const hostname = normalizeHostname(new URL(url).hostname);
 	assertAllowedHostname(hostname, ALLOW_PRIVATE_NETWORK);
@@ -291,13 +299,16 @@ async function resolveAndAssertAllowedNetwork(
 	return addresses;
 }
 
-async function resolveHost(hostname: string): Promise<LookupAddress[]> {
+async function resolveHost(hostname: Hostname): Promise<LookupAddress[]> {
 	const family = isIP(hostname);
 	if (family) return [{ address: hostname, family }];
 	return await lookup(hostname, { all: true, verbatim: true });
 }
 
-function assertAllowedHostname(hostname: string, allowPrivate: boolean): void {
+function assertAllowedHostname(
+	hostname: Hostname,
+	allowPrivate: boolean,
+): void {
 	if (allowPrivate) return;
 	if (isLocalHostname(hostname)) {
 		throw new Error("Blocked: target hostname is on the local-only deny list");
@@ -318,7 +329,7 @@ function assertAllowedAddresses(
 	}
 }
 
-function isLocalHostname(hostname: string): boolean {
+function isLocalHostname(hostname: Hostname): boolean {
 	const normalized = hostname.toLowerCase();
 	return (
 		normalized === "localhost" ||
@@ -328,8 +339,8 @@ function isLocalHostname(hostname: string): boolean {
 	);
 }
 
-function normalizeHostname(hostname: string): string {
-	return hostname.replace(/^\[(.*)\]$/, "$1");
+function normalizeHostname(hostname: string): Hostname {
+	return asHostname(hostname.replace(/^\[(.*)\]$/, "$1"));
 }
 
 function isBlockedAddress(address: string, family: number): boolean {
