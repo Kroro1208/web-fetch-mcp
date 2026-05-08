@@ -612,6 +612,110 @@ function inputSchema(description: string) {
 	});
 }
 
+type FetchToolArgs = {
+	url: string;
+	max_chars: number;
+	offset: number;
+};
+
+async function handleFetchArticle({
+	url,
+	max_chars,
+	offset,
+}: FetchToolArgs): Promise<ToolResult> {
+	try {
+		// Input
+		const { html, finalUrl, contentType } = await fetchUrl(
+			url,
+			DEFAULT_ACCEPT,
+			MAX_HTML_BYTES,
+		);
+		const fenceId = randomUUID();
+
+		// Process
+		const text = buildArticleTextFromHtml({ html, finalUrl, contentType });
+		const result = buildToolResult({
+			source: finalUrl,
+			contentType,
+			text,
+			maxChars: max_chars,
+			offset,
+			fenceId,
+		});
+
+		// Output
+		return result;
+	} catch (err) {
+		return errorResult(err);
+	}
+}
+
+async function handleFetchFull({
+	url,
+	max_chars,
+	offset,
+}: FetchToolArgs): Promise<ToolResult> {
+	try {
+		// Input
+		const { html, finalUrl, contentType } = await fetchUrl(
+			url,
+			DEFAULT_ACCEPT,
+			MAX_HTML_BYTES,
+		);
+		const fenceId = randomUUID();
+
+		// Process
+		const text = htmlToMarkdown(html);
+		const result = buildToolResult({
+			source: finalUrl,
+			contentType,
+			text,
+			maxChars: max_chars,
+			offset,
+			fenceId,
+		});
+
+		// Output
+		return result;
+	} catch (err) {
+		return errorResult(err);
+	}
+}
+
+async function handleFetchMarkdownUrl({
+	url,
+	max_chars,
+	offset,
+}: FetchToolArgs): Promise<ToolResult> {
+	try {
+		// Process
+		const targetUrl = transformMarkdownUrl(url);
+
+		// Input
+		const { html, finalUrl, contentType } = await fetchUrl(
+			targetUrl,
+			MARKDOWN_ACCEPT,
+			MAX_RESPONSE_BYTES,
+		);
+		const fenceId = randomUUID();
+
+		// Process
+		const result = buildToolResult({
+			source: finalUrl,
+			contentType,
+			text: html,
+			maxChars: max_chars,
+			offset,
+			fenceId,
+		});
+
+		// Output
+		return result;
+	} catch (err) {
+		return errorResult(err);
+	}
+}
+
 export function registerFetchTools(server: McpServer): void {
 	// ── Tool 1: fetch_article ────────────────────────────────────────────────
 	server.registerTool(
@@ -645,25 +749,7 @@ Examples:
 				openWorldHint: true,
 			},
 		},
-		async ({ url, max_chars, offset }) => {
-			try {
-				const { html, finalUrl, contentType } = await fetchUrl(
-					url,
-					DEFAULT_ACCEPT,
-					MAX_HTML_BYTES,
-				);
-				return buildToolResult({
-					source: finalUrl,
-					contentType,
-					text: buildArticleTextFromHtml({ html, finalUrl, contentType }),
-					maxChars: max_chars,
-					offset,
-					fenceId: randomUUID(),
-				});
-			} catch (err) {
-				return errorResult(err);
-			}
-		},
+		handleFetchArticle,
 	);
 
 	// ── Tool 2: fetch_full ───────────────────────────────────────────────────
@@ -697,25 +783,7 @@ Examples:
 				openWorldHint: true,
 			},
 		},
-		async ({ url, max_chars, offset }) => {
-			try {
-				const { html, finalUrl, contentType } = await fetchUrl(
-					url,
-					DEFAULT_ACCEPT,
-					MAX_HTML_BYTES,
-				);
-				return buildToolResult({
-					source: finalUrl,
-					contentType,
-					text: htmlToMarkdown(html),
-					maxChars: max_chars,
-					offset,
-					fenceId: randomUUID(),
-				});
-			} catch (err) {
-				return errorResult(err);
-			}
-		},
+		handleFetchFull,
 	);
 
 	// ── Tool 3: fetch_markdown_url ───────────────────────────────────────────
@@ -749,25 +817,6 @@ Examples:
 				openWorldHint: true,
 			},
 		},
-		async ({ url, max_chars, offset }) => {
-			try {
-				const targetUrl = transformMarkdownUrl(url);
-				const { html, finalUrl, contentType } = await fetchUrl(
-					targetUrl,
-					MARKDOWN_ACCEPT,
-					MAX_RESPONSE_BYTES,
-				);
-				return buildToolResult({
-					source: finalUrl,
-					contentType,
-					text: html,
-					maxChars: max_chars,
-					offset,
-					fenceId: randomUUID(),
-				});
-			} catch (err) {
-				return errorResult(err);
-			}
-		},
+		handleFetchMarkdownUrl,
 	);
 }
