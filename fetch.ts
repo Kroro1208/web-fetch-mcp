@@ -31,6 +31,7 @@ const MARKDOWN_ACCEPT =
 
 type Url = Brand<string, "Url">;
 type Hostname = Brand<string, "Hostname">;
+type FetchResponse = Awaited<ReturnType<typeof undiciFetch>>;
 const asUrl = (v: string): Url => v as Url;
 const asHostname = (v: string): Hostname => v as Hostname;
 
@@ -167,23 +168,7 @@ async function fetchUrl(
 	const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
 
 	try {
-		let currentUrl: Url = asUrl(url);
-		let res: Awaited<ReturnType<typeof undiciFetch>> | null = null;
-
-		for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-			res = await fetchOnce(currentUrl, accept, controller.signal);
-			const next = nextRedirectUrl(res, currentUrl);
-			if (next === null) break;
-			if (redirects === MAX_REDIRECTS) {
-				throw new Error(`Too many redirects: exceeded ${MAX_REDIRECTS}`);
-			}
-			currentUrl = next;
-		}
-
-		if (!res) {
-			throw new Error("Fetch failed before receiving a response");
-		}
-
+		const res = await fetchWithRedirects(asUrl(url), accept, controller.signal);
 		assertResponseAcceptable(res, maxBytes);
 
 		const contentType = res.headers.get("content-type") ?? "";
@@ -198,11 +183,26 @@ async function fetchUrl(
 	}
 }
 
+async function fetchWithRedirects(
+	currentUrl: Url,
+	accept: string,
+	signal: AbortSignal,
+	redirects = 0,
+): Promise<FetchResponse> {
+	const res = await fetchOnce(currentUrl, accept, signal);
+	const next = nextRedirectUrl(res, currentUrl);
+	if (next === null) return res;
+	if (redirects === MAX_REDIRECTS) {
+		throw new Error(`Too many redirects: exceeded ${MAX_REDIRECTS}`);
+	}
+	return fetchWithRedirects(next, accept, signal, redirects + 1);
+}
+
 async function fetchOnce(
 	url: Url,
 	accept: string,
 	signal: AbortSignal,
-): Promise<Awaited<ReturnType<typeof undiciFetch>>> {
+): Promise<FetchResponse> {
 	assertHttpScheme(url);
 	const addresses = await resolveAndAssertAllowedNetwork(url);
 	if (addresses.length === 0) {
@@ -225,10 +225,7 @@ async function fetchOnce(
 	}
 }
 
-function nextRedirectUrl(
-	res: Awaited<ReturnType<typeof undiciFetch>>,
-	currentUrl: Url,
-): Url | null {
+function nextRedirectUrl(res: FetchResponse, currentUrl: Url): Url | null {
 	if (!isRedirect(res.status)) return null;
 	const location = res.headers.get("location");
 	if (!location) {
@@ -237,10 +234,7 @@ function nextRedirectUrl(
 	return asUrl(new URL(location, currentUrl).toString());
 }
 
-function assertResponseAcceptable(
-	res: Awaited<ReturnType<typeof undiciFetch>>,
-	maxBytes: number,
-): void {
+function assertResponseAcceptable(res: FetchResponse, maxBytes: number): void {
 	if (!res.ok) {
 		throw new Error(`HTTP ${res.status} ${res.statusText}`);
 	}
@@ -366,7 +360,7 @@ function isTextContentType(contentType: string): boolean {
 }
 
 async function readTextWithLimit(
-	res: Awaited<ReturnType<typeof undiciFetch>>,
+	res: FetchResponse,
 	maxBytes: number,
 	charset: string,
 ): Promise<string> {
@@ -374,24 +368,30 @@ async function readTextWithLimit(
 
 	const reader = res.body.getReader();
 	const decoder = createTextDecoder(charset);
-	let bytes = 0;
-	let text = "";
+	return readTextChunks(reader, decoder, maxBytes, { bytes: 0, text: "" });
+}
 
-	while (true) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		bytes += value.byteLength;
-		if (bytes > maxBytes) {
-			await reader.cancel();
-			throw new Error(
-				`Response too large: exceeded ${maxBytes.toLocaleString()} bytes`,
-			);
-		}
-		text += decoder.decode(value, { stream: true });
+async function readTextChunks(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	decoder: TextDecoder,
+	maxBytes: number,
+	state: { bytes: number; text: string },
+): Promise<string> {
+	const { done, value } = await reader.read();
+	if (done) return state.text + decoder.decode();
+
+	const nextBytes = state.bytes + value.byteLength;
+	if (nextBytes > maxBytes) {
+		await reader.cancel();
+		throw new Error(
+			`Response too large: exceeded ${maxBytes.toLocaleString()} bytes`,
+		);
 	}
 
-	text += decoder.decode();
-	return text;
+	return readTextChunks(reader, decoder, maxBytes, {
+		bytes: nextBytes,
+		text: state.text + decoder.decode(value, { stream: true }),
+	});
 }
 
 function getCharset(contentType: string): string {
@@ -416,6 +416,15 @@ function extractArticle(
 	const article = reader.parse();
 	if (!article) return null;
 	return { title: article.title, content: article.content };
+}
+
+function extractArticleMarkdown(
+	html: string,
+	url: string,
+): { title: string; markdown: string } | null {
+	const article = extractArticle(html, url);
+	if (!article) return null;
+	return { title: article.title, markdown: htmlToMarkdown(article.content) };
 }
 
 function htmlToMarkdown(html: string): string {
@@ -482,24 +491,48 @@ ${safeText}
 </${closeTag} fence="${args.fenceId}">${args.truncated ? `\n\n> ⚠️ truncated: call again with offset=${args.nextOffset}` : ""}`;
 }
 
-// Pure: picks the right text-construction strategy from fetch results.
+function shouldReturnRawContent(contentType: string): boolean {
+	return (
+		contentType.includes("text/markdown") || contentType.includes("text/plain")
+	);
+}
+
+// Pure: picks the right text assembly strategy from already-prepared content.
 function buildArticleText(args: {
 	html: string;
 	finalUrl: string;
 	contentType: string;
+	article: { title: string; markdown: string } | null;
+	fallbackMarkdown: string;
 }): string {
-	if (
-		args.contentType.includes("text/markdown") ||
-		args.contentType.includes("text/plain")
-	) {
+	if (shouldReturnRawContent(args.contentType)) {
 		return args.html;
 	}
-	const article = extractArticle(args.html, args.finalUrl);
-	if (article) {
-		const md = htmlToMarkdown(article.content);
-		return `# ${article.title}\n\n> source: ${args.finalUrl}\n\n${md}`;
+	if (args.article) {
+		return `# ${args.article.title}\n\n> source: ${args.finalUrl}\n\n${args.article.markdown}`;
 	}
-	return htmlToMarkdown(args.html);
+	return args.fallbackMarkdown;
+}
+
+function buildArticleTextFromHtml(args: {
+	html: string;
+	finalUrl: string;
+	contentType: string;
+}): string {
+	if (shouldReturnRawContent(args.contentType)) {
+		return buildArticleText({
+			...args,
+			article: null,
+			fallbackMarkdown: "",
+		});
+	}
+
+	const article = extractArticleMarkdown(args.html, args.finalUrl);
+	return buildArticleText({
+		...args,
+		article,
+		fallbackMarkdown: article ? "" : htmlToMarkdown(args.html),
+	});
 }
 
 type ToolResult = {
@@ -622,7 +655,7 @@ Examples:
 				return buildToolResult({
 					source: finalUrl,
 					contentType,
-					text: buildArticleText({ html, finalUrl, contentType }),
+					text: buildArticleTextFromHtml({ html, finalUrl, contentType }),
 					maxChars: max_chars,
 					offset,
 					fenceId: randomUUID(),
