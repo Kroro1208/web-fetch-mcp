@@ -3,8 +3,6 @@
 Claude Code のビルトイン `WebFetch` ツールは、ほぼすべてのページを **Haiku で要約してから** メインモデルに渡します。
 このサーバーはその要約レイヤーを完全にバイパスし、生の Markdown コンテンツを直接返します。
 
-> 参考: [あなたのClaude CodeのWebFetch、実はWebをちゃんと読んでいない](https://zenn.dev/zhizhiarv/articles/claude-code-webfetch-haiku-summary)
-
 ## ツール一覧
 
 | ツール名 | 用途 |
