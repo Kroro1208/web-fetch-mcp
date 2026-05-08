@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { LookupAddress } from "node:dns";
 import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { BlockList, isIP, type LookupFunction } from "node:net";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Readability } from "@mozilla/readability";
 import { JSDOM } from "jsdom";
@@ -15,10 +15,6 @@ const MAX_HTML_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
 const MAX_REDIRECTS = 10;
 
-// Operator-only override. Hidden from the LLM-visible tool surface so an
-// attacker who controls a fetched page cannot prompt-inject the model into
-// flipping the SSRF guard. Set FETCH_MCP_ALLOW_PRIVATE_NETWORK=1 to permit
-// private/loopback targets (e.g. for local dev).
 const ALLOW_PRIVATE_NETWORK =
 	process.env.FETCH_MCP_ALLOW_PRIVATE_NETWORK === "1" ||
 	process.env.FETCH_MCP_ALLOW_PRIVATE_NETWORK === "true";
@@ -44,11 +40,6 @@ const urlSchema = z
 	)
 	.describe("取得するURL");
 
-// Block private, loopback, link-local, multicast, and special-purpose ranges.
-// IPv4 and IPv6 are kept in separate BlockList instances on purpose: a single
-// BlockList that carries `::ffff:0:0/96` will mistakenly match every IPv4
-// address because Node internally normalizes IPv4 to its v4-mapped form
-// before subnet comparison.
 const blockedV4 = (() => {
 	const list = new BlockList();
 	// RFC 1918 + RFC 6890 / IANA Special-Purpose
@@ -73,9 +64,6 @@ const blockedV6 = (() => {
 	const list = new BlockList();
 	list.addAddress("::", "ipv6"); // Unspecified
 	list.addAddress("::1", "ipv6"); // Loopback
-	// IPv4-mapped (`::ffff:0:0/96`) and IPv4-compatible (`::/96`) are matched
-	// by extractEmbeddedV4 + isBlockedAddress, not by this list, to avoid the
-	// IPv4-side cross-contamination described above.
 	list.addSubnet("64:ff9b::", 96, "ipv6"); // NAT64 well-known prefix
 	list.addSubnet("64:ff9b:1::", 48, "ipv6"); // NAT64 local
 	list.addSubnet("100::", 64, "ipv6"); // Discard-only
@@ -85,26 +73,27 @@ const blockedV6 = (() => {
 	return list;
 })();
 
-// Returns the embedded IPv4 dotted-decimal for v4-mapped (`::ffff:...`) or
-// v4-compatible (`::...`) IPv6 forms — covering both dotted and hex hextet
-// serializations the WHATWG URL parser may produce.
+function hextetsToIpv4(highHex: string, lowHex: string): string {
+	const high = Number.parseInt(highHex, 16);
+	const low = Number.parseInt(lowHex, 16);
+	return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+}
+
 function extractEmbeddedV4(lower: string): string | null {
-	let m = lower.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-	if (m) return m[1];
-	m = lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-	if (m) {
-		const high = Number.parseInt(m[1], 16);
-		const low = Number.parseInt(m[2], 16);
-		return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
-	}
-	m = lower.match(/^::(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-	if (m) return m[1];
-	m = lower.match(/^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-	if (m) {
-		const high = Number.parseInt(m[1], 16);
-		const low = Number.parseInt(m[2], 16);
-		return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
-	}
+	const mappedDotted = lower.match(
+		/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/,
+	);
+	if (mappedDotted) return mappedDotted[1];
+
+	const mappedHex = lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+	if (mappedHex) return hextetsToIpv4(mappedHex[1], mappedHex[2]);
+
+	const compatDotted = lower.match(/^::(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+	if (compatDotted) return compatDotted[1];
+
+	const compatHex = lower.match(/^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+	if (compatHex) return hextetsToIpv4(compatHex[1], compatHex[2]);
+
 	return null;
 }
 
@@ -114,18 +103,14 @@ const turndown = new TurndownService({
 	bulletListMarker: "-",
 });
 
-// Preserve table structure but strip executable / dangerous content first.
-// Without this, the previous implementation emitted `node.outerHTML` verbatim,
-// letting <script>, <iframe>, srcdoc, on*-handlers, and javascript:/data: URLs
-// survive into the returned Markdown.
 turndown.addRule("keep-table", {
 	filter: "table",
 	replacement(_content, node) {
-		return `\n\n${sanitizeElementHtml(node as Element)}\n\n`;
+		return `\n\n${sanitizeElementHtml(node)}\n\n`;
 	},
 });
 
-function sanitizeElementHtml(node: Element): string {
+function sanitizeElementHtml(node: HTMLElement): string {
 	const clone = node.cloneNode(true) as Element;
 	const blocklist =
 		"script, style, iframe, object, embed, link, meta, form, input, button, textarea, select, base, frame, frameset";
@@ -176,72 +161,22 @@ async function fetchUrl(
 		let res: Awaited<ReturnType<typeof undiciFetch>> | null = null;
 
 		for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-			// Defense-in-depth: re-check the protocol on every iteration. Zod only
-			// guards the user-supplied entry URL; redirects could otherwise smuggle
-			// data:/file:/etc. and bypass the SSRF resolver entirely.
-			const parsed = new URL(currentUrl);
-			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-				throw new Error("Blocked: redirect target must use http or https");
-			}
-
-			// Validate AND pin the address. The lookup result is reused as the
-			// connector's lookup callback so the actual TCP connection cannot
-			// resolve to a different IP than the one we just approved (defends
-			// against DNS rebinding TOCTOU between this validator and undici).
-			const addresses = await resolveAndAssertAllowedNetwork(currentUrl);
-			if (addresses.length === 0) {
-				throw new Error("DNS resolution returned no usable addresses");
-			}
-			const agent = createPinnedAgent(addresses);
-
-			try {
-				res = await undiciFetch(currentUrl, {
-					headers: {
-						"User-Agent": USER_AGENT,
-						Accept: accept,
-						"Accept-Language": "ja,en;q=0.9",
-					},
-					signal: controller.signal,
-					redirect: "manual",
-					dispatcher: agent,
-				});
-			} finally {
-				agent.close().catch(() => {});
-			}
-
-			if (!isRedirect(res.status)) break;
-
-			const location = res.headers.get("location");
-			if (!location) {
-				throw new Error(`HTTP ${res.status} redirect without Location header`);
-			}
-
-			currentUrl = new URL(location, currentUrl).toString();
+			res = await fetchOnce(currentUrl, accept, controller.signal);
+			const next = nextRedirectUrl(res, currentUrl);
+			if (next === null) break;
 			if (redirects === MAX_REDIRECTS) {
 				throw new Error(`Too many redirects: exceeded ${MAX_REDIRECTS}`);
 			}
+			currentUrl = next;
 		}
 
 		if (!res) {
 			throw new Error("Fetch failed before receiving a response");
 		}
 
-		if (!res.ok) {
-			throw new Error(`HTTP ${res.status} ${res.statusText}`);
-		}
+		assertResponseAcceptable(res, maxBytes);
 
 		const contentType = res.headers.get("content-type") ?? "";
-		if (!isTextContentType(contentType)) {
-			throw new Error(`Unsupported content-type: ${contentType || "unknown"}`);
-		}
-
-		const contentLength = res.headers.get("content-length");
-		if (contentLength && Number(contentLength) > maxBytes) {
-			throw new Error(
-				`Response too large: ${Number(contentLength).toLocaleString()} bytes (limit: ${maxBytes.toLocaleString()} bytes)`,
-			);
-		}
-
 		const html = await readTextWithLimit(
 			res,
 			maxBytes,
@@ -253,28 +188,92 @@ async function fetchUrl(
 	}
 }
 
+async function fetchOnce(
+	url: string,
+	accept: string,
+	signal: AbortSignal,
+): Promise<Awaited<ReturnType<typeof undiciFetch>>> {
+	assertHttpScheme(url);
+	const addresses = await resolveAndAssertAllowedNetwork(url);
+	if (addresses.length === 0) {
+		throw new Error("DNS resolution returned no usable addresses");
+	}
+	const agent = createPinnedAgent(addresses);
+	try {
+		return await undiciFetch(url, {
+			headers: {
+				"User-Agent": USER_AGENT,
+				Accept: accept,
+				"Accept-Language": "ja,en;q=0.9",
+			},
+			signal,
+			redirect: "manual",
+			dispatcher: agent,
+		});
+	} finally {
+		agent.close().catch(() => {});
+	}
+}
+
+function nextRedirectUrl(
+	res: Awaited<ReturnType<typeof undiciFetch>>,
+	currentUrl: string,
+): string | null {
+	if (!isRedirect(res.status)) return null;
+	const location = res.headers.get("location");
+	if (!location) {
+		throw new Error(`HTTP ${res.status} redirect without Location header`);
+	}
+	return new URL(location, currentUrl).toString();
+}
+
+function assertResponseAcceptable(
+	res: Awaited<ReturnType<typeof undiciFetch>>,
+	maxBytes: number,
+): void {
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status} ${res.statusText}`);
+	}
+	const contentType = res.headers.get("content-type") ?? "";
+	if (!isTextContentType(contentType)) {
+		throw new Error(`Unsupported content-type: ${contentType || "unknown"}`);
+	}
+	const contentLength = res.headers.get("content-length");
+	if (contentLength && Number(contentLength) > maxBytes) {
+		throw new Error(
+			`Response too large: ${Number(contentLength).toLocaleString()} bytes (limit: ${maxBytes.toLocaleString()} bytes)`,
+		);
+	}
+}
+
+function assertHttpScheme(url: string): void {
+	const protocol = new URL(url).protocol;
+	if (protocol !== "http:" && protocol !== "https:") {
+		throw new Error("Blocked: redirect target must use http or https");
+	}
+}
+type FlexibleLookupCallback = (
+	err: NodeJS.ErrnoException | null,
+	address: string | LookupAddress[],
+	family?: number,
+) => void;
+
 function createPinnedAgent(addresses: LookupAddress[]): Agent {
 	const list = addresses.map(({ address, family }) => ({ address, family }));
 	const primary = list[0];
+	const pinnedLookup = (
+		_hostname: string,
+		options: { all?: boolean },
+		callback: FlexibleLookupCallback,
+	): void => {
+		if (options.all) {
+			callback(null, list);
+			return;
+		}
+		callback(null, primary.address, primary.family);
+	};
 	return new Agent({
-		connect: {
-			lookup: (_hostname, options, callback) => {
-				if ((options as { all?: boolean })?.all) {
-					(callback as (err: Error | null, addresses: LookupAddress[]) => void)(
-						null,
-						list,
-					);
-					return;
-				}
-				(
-					callback as (
-						err: Error | null,
-						address: string,
-						family: number,
-					) => void
-				)(null, primary.address, primary.family);
-			},
-		},
+		connect: { lookup: pinnedLookup as LookupFunction },
 	});
 }
 
@@ -286,33 +285,37 @@ async function resolveAndAssertAllowedNetwork(
 	url: string,
 ): Promise<LookupAddress[]> {
 	const hostname = normalizeHostname(new URL(url).hostname);
+	assertAllowedHostname(hostname, ALLOW_PRIVATE_NETWORK);
+	const addresses = await resolveHost(hostname);
+	assertAllowedAddresses(addresses, ALLOW_PRIVATE_NETWORK);
+	return addresses;
+}
 
-	if (ALLOW_PRIVATE_NETWORK) {
-		const family = isIP(hostname);
-		if (family) return [{ address: hostname, family }];
-		return await lookup(hostname, { all: true, verbatim: true });
-	}
+async function resolveHost(hostname: string): Promise<LookupAddress[]> {
+	const family = isIP(hostname);
+	if (family) return [{ address: hostname, family }];
+	return await lookup(hostname, { all: true, verbatim: true });
+}
 
+function assertAllowedHostname(hostname: string, allowPrivate: boolean): void {
+	if (allowPrivate) return;
 	if (isLocalHostname(hostname)) {
-		// Generic message: do not echo the hostname back to the caller; that
-		// just confirms private DNS records to whoever drives the tool.
 		throw new Error("Blocked: target hostname is on the local-only deny list");
 	}
+}
 
-	const family = isIP(hostname);
-	const addresses: LookupAddress[] = family
-		? [{ address: hostname, family }]
-		: await lookup(hostname, { all: true, verbatim: true });
-
-	for (const { address, family: f } of addresses) {
-		if (isBlockedAddress(address, f)) {
+function assertAllowedAddresses(
+	addresses: LookupAddress[],
+	allowPrivate: boolean,
+): void {
+	if (allowPrivate) return;
+	for (const { address, family } of addresses) {
+		if (isBlockedAddress(address, family)) {
 			throw new Error(
 				"Blocked: target resolves to a private/loopback/special-purpose address",
 			);
 		}
 	}
-
-	return addresses;
 }
 
 function isLocalHostname(hostname: string): boolean {
@@ -333,9 +336,6 @@ function isBlockedAddress(address: string, family: number): boolean {
 	if (family === 4) return blockedV4.check(address, "ipv4");
 	if (family === 6) {
 		const lower = address.toLowerCase();
-		// Block any IPv4 embedded in v4-mapped or v4-compatible form regardless of
-		// serialization; OS routability of these forms is unpredictable so we
-		// treat them as private wholesale.
 		if (extractEmbeddedV4(lower) !== null) return true;
 		return blockedV6.check(address, "ipv6");
 	}
@@ -441,6 +441,9 @@ function truncate(
 	};
 }
 
+// Pure: formats a fenced trust boundary around `text` using a caller-supplied
+// `fenceId` so this function is referentially transparent. The shell calls
+// `randomUUID()` and passes the result in.
 function formatTextResult(args: {
 	source: string;
 	contentType?: string;
@@ -448,12 +451,9 @@ function formatTextResult(args: {
 	totalChars: number;
 	nextOffset: number | null;
 	truncated: boolean;
+	fenceId: string;
 }): string {
-	// Per-call random fence id. Even if the upstream body contains the literal
-	// string `</untrusted-content>`, the model can verify the closing tag's
-	// UUID against the metadata header. The replace below is belt-and-braces.
-	const fenceId = randomUUID();
-	const openTag = `untrusted-content fence="${fenceId}"`;
+	const openTag = `untrusted-content fence="${args.fenceId}"`;
 	const closeTag = `untrusted-content`;
 	const safeText = args.text.replace(
 		/<\s*\/\s*untrusted-content/gi,
@@ -464,11 +464,89 @@ function formatTextResult(args: {
 > content_type: ${args.contentType || "unknown"}
 > total_chars: ${args.totalChars}
 > next_offset: ${next}
-> trust_fence: ${fenceId}
+> trust_fence: ${args.fenceId}
 
 <${openTag}>
 ${safeText}
-</${closeTag} fence="${fenceId}">${args.truncated ? `\n\n> ⚠️ truncated: call again with offset=${args.nextOffset}` : ""}`;
+</${closeTag} fence="${args.fenceId}">${args.truncated ? `\n\n> ⚠️ truncated: call again with offset=${args.nextOffset}` : ""}`;
+}
+
+// Pure: picks the right text-construction strategy from fetch results.
+function buildArticleText(args: {
+	html: string;
+	finalUrl: string;
+	contentType: string;
+}): string {
+	if (
+		args.contentType.includes("text/markdown") ||
+		args.contentType.includes("text/plain")
+	) {
+		return args.html;
+	}
+	const article = extractArticle(args.html, args.finalUrl);
+	if (article) {
+		const md = htmlToMarkdown(article.content);
+		return `# ${article.title}\n\n> source: ${args.finalUrl}\n\n${md}`;
+	}
+	return htmlToMarkdown(args.html);
+}
+
+type ToolResult = {
+	content: [{ type: "text"; text: string }];
+	isError?: boolean;
+};
+
+// Pure: truncates the assembled body and wraps it with the trust fence.
+function buildToolResult(args: {
+	source: string;
+	contentType: string;
+	text: string;
+	maxChars: number;
+	offset: number;
+	fenceId: string;
+}): ToolResult {
+	const chunk = truncate(args.text, args.maxChars, args.offset);
+	return {
+		content: [
+			{
+				type: "text",
+				text: formatTextResult({
+					source: args.source,
+					contentType: args.contentType,
+					text: chunk.text,
+					totalChars: chunk.totalChars,
+					nextOffset: chunk.nextOffset,
+					truncated: chunk.truncated,
+					fenceId: args.fenceId,
+				}),
+			},
+		],
+	};
+}
+
+// Pure: caller passes the URL transformations as plain string ops.
+function transformMarkdownUrl(input: string): string {
+	const ghBlobMatch = input.match(
+		/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/,
+	);
+	if (ghBlobMatch) {
+		return `https://raw.githubusercontent.com/${ghBlobMatch[1]}/${ghBlobMatch[2]}/${ghBlobMatch[3]}`;
+	}
+	if (
+		input.startsWith("https://docs.aws.amazon.com/") &&
+		input.endsWith(".html")
+	) {
+		return input.replace(/\.html$/, ".md");
+	}
+	return input;
+}
+
+function errorResult(err: unknown): ToolResult {
+	const message = err instanceof Error ? err.message : String(err);
+	return {
+		content: [{ type: "text", text: `Error: ${message}` }],
+		isError: true,
+	};
 }
 
 function inputSchema(description: string) {
@@ -530,76 +608,16 @@ Examples:
 					DEFAULT_ACCEPT,
 					MAX_HTML_BYTES,
 				);
-
-				// Markdownレスポンスはそのまま返す
-				if (
-					contentType.includes("text/markdown") ||
-					contentType.includes("text/plain")
-				) {
-					const chunk = truncate(html, max_chars, offset);
-					return {
-						content: [
-							{
-								type: "text",
-								text: formatTextResult({
-									source: finalUrl,
-									contentType,
-									text: chunk.text,
-									totalChars: chunk.totalChars,
-									nextOffset: chunk.nextOffset,
-									truncated: chunk.truncated,
-								}),
-							},
-						],
-					};
-				}
-
-				const article = extractArticle(html, finalUrl);
-				if (article) {
-					const md = htmlToMarkdown(article.content);
-					const full = `# ${article.title}\n\n> source: ${finalUrl}\n\n${md}`;
-					const chunk = truncate(full, max_chars, offset);
-					return {
-						content: [
-							{
-								type: "text",
-								text: formatTextResult({
-									source: finalUrl,
-									contentType,
-									text: chunk.text,
-									totalChars: chunk.totalChars,
-									nextOffset: chunk.nextOffset,
-									truncated: chunk.truncated,
-								}),
-							},
-						],
-					};
-				}
-
-				// Readabilityで取れない場合はフルHTMLをMarkdownに変換
-				const md = htmlToMarkdown(html);
-				const chunk = truncate(md, max_chars, offset);
-				return {
-					content: [
-						{
-							type: "text",
-							text: formatTextResult({
-								source: finalUrl,
-								contentType,
-								text: chunk.text,
-								totalChars: chunk.totalChars,
-								nextOffset: chunk.nextOffset,
-								truncated: chunk.truncated,
-							}),
-						},
-					],
-				};
+				return buildToolResult({
+					source: finalUrl,
+					contentType,
+					text: buildArticleText({ html, finalUrl, contentType }),
+					maxChars: max_chars,
+					offset,
+					fenceId: randomUUID(),
+				});
 			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
-				return {
-					content: [{ type: "text", text: `Error: ${message}` }],
-					isError: true,
-				};
+				return errorResult(err);
 			}
 		},
 	);
@@ -642,29 +660,16 @@ Examples:
 					DEFAULT_ACCEPT,
 					MAX_HTML_BYTES,
 				);
-				const md = htmlToMarkdown(html);
-				const chunk = truncate(md, max_chars, offset);
-				return {
-					content: [
-						{
-							type: "text",
-							text: formatTextResult({
-								source: finalUrl,
-								contentType,
-								text: chunk.text,
-								totalChars: chunk.totalChars,
-								nextOffset: chunk.nextOffset,
-								truncated: chunk.truncated,
-							}),
-						},
-					],
-				};
+				return buildToolResult({
+					source: finalUrl,
+					contentType,
+					text: htmlToMarkdown(html),
+					maxChars: max_chars,
+					offset,
+					fenceId: randomUUID(),
+				});
 			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
-				return {
-					content: [{ type: "text", text: `Error: ${message}` }],
-					isError: true,
-				};
+				return errorResult(err);
 			}
 		},
 	);
@@ -702,53 +707,22 @@ Examples:
 		},
 		async ({ url, max_chars, offset }) => {
 			try {
-				// URL自動変換
-				let targetUrl = url;
-
-				// GitHub blob URL → raw URL
-				const ghBlobMatch = url.match(
-					/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/,
+				const targetUrl = transformMarkdownUrl(url);
+				const { html, finalUrl, contentType } = await fetchUrl(
+					targetUrl,
+					MARKDOWN_ACCEPT,
+					MAX_RESPONSE_BYTES,
 				);
-				if (ghBlobMatch) {
-					targetUrl = `https://raw.githubusercontent.com/${ghBlobMatch[1]}/${ghBlobMatch[2]}/${ghBlobMatch[3]}`;
-				}
-
-				// AWS docs .html → .md
-				if (
-					url.startsWith("https://docs.aws.amazon.com/") &&
-					url.endsWith(".html")
-				) {
-					targetUrl = url.replace(/\.html$/, ".md");
-				}
-
-				const {
-					html: body,
-					finalUrl,
+				return buildToolResult({
+					source: finalUrl,
 					contentType,
-				} = await fetchUrl(targetUrl, MARKDOWN_ACCEPT, MAX_RESPONSE_BYTES);
-				const chunk = truncate(body, max_chars, offset);
-
-				return {
-					content: [
-						{
-							type: "text",
-							text: formatTextResult({
-								source: finalUrl,
-								contentType,
-								text: chunk.text,
-								totalChars: chunk.totalChars,
-								nextOffset: chunk.nextOffset,
-								truncated: chunk.truncated,
-							}),
-						},
-					],
-				};
+					text: html,
+					maxChars: max_chars,
+					offset,
+					fenceId: randomUUID(),
+				});
 			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
-				return {
-					content: [{ type: "text", text: `Error: ${message}` }],
-					isError: true,
-				};
+				return errorResult(err);
 			}
 		},
 	);
